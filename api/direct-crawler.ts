@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import Parser from 'rss-parser';
 import { createClient } from '@libsql/client';
+import { toEmbedUrl } from '../src/shared/articleBody.js';
 
 export const maxDuration = 60;
 const COOKIE = 'world_news_admin_session';
@@ -303,6 +304,8 @@ function addImage(
 ) {
   const url = absoluteUrl(rawUrl, pageUrl);
   if (!url || !/^https?:\/\//i.test(url)) return;
+  // Skip logos, icons, avatars, tracking pixels and vector UI assets.
+  if (/\.svg(\?|$)|\/(?:logo|logos|icons?|sprites?|avatars?|badges?)\/|[-_/](?:logo|icon|sprite|avatar|placeholder|pixel|spacer|blank)[-_.]|gravatar\.com|doubleclick|\/ads?\//i.test(url)) return;
   const key = imageKey(url);
   if (seen.has(key)) return;
   seen.add(key);
@@ -524,7 +527,143 @@ async function fetchFeed(rssUrl: string) {
   }
 }
 
+const BOILERPLATE = /^(advertisement|ad|related|read more|read also|see also|more:|sign up|subscribe|follow us|share this|click here|watch:|listen:|image:|photo:|copyright|©|all rights reserved|this article|we use cookies|newsletter)/i;
+
+/**
+ * Pulls the article's own structure (paragraphs, sub-headings, lists, quotes)
+ * from the source HTML and returns it as lightweight markdown lines.
+ */
+function extractStructuredBlocks(articleHtml: string): string[] {
+  const cleaned = String(articleHtml || '')
+    .replace(/<(script|style|noscript|svg|form|button|nav|aside|footer|figure|figcaption|iframe)\b[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ');
+  const blocks: string[] = [];
+  const seen = new Set<string>();
+  const pattern = /<(p|h2|h3|h4|li|blockquote)\b[^>]*>([\s\S]*?)<\/\1>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(cleaned))) {
+    const tag = match[1].toLowerCase();
+    const text = stripHtml(match[2]).replace(/\s+/g, ' ').trim();
+    if (!text || seen.has(text)) continue;
+    if (BOILERPLATE.test(text)) continue;
+    if (tag === 'p' && text.length < 40) continue;
+    if ((tag === 'h2' || tag === 'h3' || tag === 'h4') && (text.length < 6 || text.length > 120)) continue;
+    if (tag === 'li' && (text.length < 25 || text.length > 400)) continue;
+    seen.add(text);
+    if (tag === 'h2') blocks.push('## ' + text);
+    else if (tag === 'h3' || tag === 'h4') blocks.push('### ' + text);
+    else if (tag === 'li') blocks.push('- ' + text);
+    else if (tag === 'blockquote') blocks.push('> ' + text);
+    else blocks.push(text);
+    if (blocks.length >= 80) break;
+  }
+  // Drop headings that ended up with no content after them.
+  return blocks.filter((block, index) => !block.startsWith('#') || (blocks[index + 1] && !blocks[index + 1].startsWith('#')));
+}
+
+function blocksToMarkdown(blocks: string[]): string {
+  const lines: string[] = [];
+  blocks.forEach((block, index) => {
+    const isList = block.startsWith('- ');
+    const previousIsList = index > 0 && blocks[index - 1].startsWith('- ');
+    if (lines.length && !(isList && previousIsList)) lines.push('');
+    lines.push(block);
+  });
+  return lines.join('\n');
+}
+
+function splitParagraphs(text: string, target = 420): string[] {
+  const sentences = String(text || '').replace(/\s+/g, ' ').trim().match(/[^.!?]+(?:[.!?]+["'”’)]*|$)/g) || [];
+  const paragraphs: string[] = [];
+  let current = '';
+  for (const sentence of sentences.map((item) => item.trim()).filter(Boolean)) {
+    if (current && current.length + sentence.length > target) {
+      paragraphs.push(current);
+      current = sentence;
+    } else {
+      current = current ? current + ' ' + sentence : sentence;
+    }
+  }
+  if (current) paragraphs.push(current);
+  return paragraphs;
+}
+
+type ExtractedVideo = { embedUrl: string; pageUrl: string; thumbnail: string };
+
+/** Finds an embeddable video (YouTube, Vimeo, Dailymotion or MP4) in the source page. */
+function extractVideo(html: string, articleHtml: string, jsonLd: any[], pageUrl: string): ExtractedVideo | null {
+  const candidates: Array<{ url: string; thumbnail?: string }> = [];
+  for (const scope of [articleHtml, html]) {
+    if (!scope) continue;
+    for (const tag of scope.match(/<iframe\b[^>]*>/gi) || []) {
+      const attrs = parseTagAttributes(tag);
+      const src = absoluteUrl(attrs.src || attrs['data-src'] || attrs['data-lazy-src'] || '', pageUrl);
+      if (src) candidates.push({ url: src });
+    }
+    if (scope === articleHtml) {
+      for (const tag of scope.match(/<(?:video|source)\b[^>]*>/gi) || []) {
+        const attrs = parseTagAttributes(tag);
+        const src = absoluteUrl(attrs.src || '', pageUrl);
+        if (src) candidates.push({ url: src, thumbnail: absoluteUrl(attrs.poster || '', pageUrl) });
+      }
+    }
+    if (candidates.some((candidate) => toEmbedUrl(candidate.url))) break;
+  }
+  for (const item of jsonLd) {
+    const types = ([] as string[]).concat(item?.['@type'] || []);
+    const videoNodes = types.includes('VideoObject') ? [item] : ([] as any[]).concat(item?.video || []);
+    for (const video of videoNodes) {
+      const thumb = extractJsonLdImageValues(video?.thumbnailUrl || video?.thumbnail)[0] || '';
+      [video?.embedUrl, video?.contentUrl, video?.url].filter(Boolean).forEach((url: string) =>
+        candidates.push({ url: absoluteUrl(url, pageUrl), thumbnail: absoluteUrl(thumb, pageUrl) })
+      );
+    }
+  }
+  const ogVideo =
+    extractMetaContent(html, ['og:video:secure_url']) ||
+    extractMetaContent(html, ['og:video:url']) ||
+    extractMetaContent(html, ['og:video']) ||
+    extractMetaContent(html, ['twitter:player']);
+  if (ogVideo) candidates.push({ url: absoluteUrl(ogVideo, pageUrl) });
+
+  for (const candidate of candidates) {
+    const embedUrl = toEmbedUrl(candidate.url);
+    if (embedUrl) return { embedUrl, pageUrl: candidate.url, thumbnail: candidate.thumbnail || '' };
+  }
+  return null;
+}
+
+const ENGLISH_MARKERS = new Set(['the', 'and', 'of', 'to', 'in', 'is', 'that', 'for', 'on', 'with', 'was', 'said', 'it', 'as', 'by', 'at', 'from', 'has', 'have', 'are', 'be', 'his', 'her', 'their', 'will', 'were', 'this', 'after', 'but', 'not']);
+
+/** Heuristic language check so the English edition only carries English copy. */
+function looksEnglish(text: string): boolean {
+  const sample = String(text || '').slice(0, 4000);
+  if (!sample.trim()) return false;
+  const letters = sample.replace(/[^\p{L}]/gu, '');
+  if (!letters.length) return false;
+  const latin = letters.replace(/[^A-Za-zÀ-ɏ]/g, '').length;
+  if (latin / letters.length < 0.85) return false;
+  const words = sample.toLowerCase().match(/[a-z']+/g) || [];
+  if (words.length < 8) return true;
+  const markers = words.filter((word) => ENGLISH_MARKERS.has(word)).length;
+  return markers / words.length >= 0.08;
+}
+
+function declaredLanguage(html: string): string {
+  const htmlLang = html.match(/<html\b[^>]*\blang=["']?([a-zA-Z-]+)/i)?.[1] || '';
+  const ogLocale = extractMetaContent(html, ['og:locale']);
+  return (htmlLang || ogLocale || '').toLowerCase().replace('_', '-');
+}
+
 async function fetchPageMetadata(url: string) {
+  const empty = {
+    description: '',
+    images: [] as Array<{ url: string; alt?: string; caption?: string; source?: string }>,
+    articleText: '',
+    blocks: [] as string[],
+    video: null as ExtractedVideo | null,
+    language: '',
+  };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);
   try {
@@ -532,18 +671,13 @@ async function fetchPageMetadata(url: string) {
       headers: {
         'User-Agent': 'Mozilla/5.0 (compatible; NewsDiscover/1.0; +https://www.newsdiscover.org)',
         Accept: 'text/html,application/xhtml+xml',
+        'Accept-Language': 'en;q=1.0',
       },
       signal: controller.signal,
       redirect: 'follow',
     });
 
-    if (!response.ok) {
-      return {
-        description: '',
-        images: [] as Array<{ url: string; alt?: string; caption?: string; source?: string }>,
-        articleText: '',
-      };
-    }
+    if (!response.ok) return empty;
 
     const html = (await response.text()).slice(0, 1_500_000);
     const jsonLd = extractJsonLd(html);
@@ -564,76 +698,132 @@ async function fetchPageMetadata(url: string) {
       .find((value) => value.length >= 100) || '';
 
     const articleBlock =
+      html.match(/<(?:main|section|div)\b[^>]*(?:itemprop=["']articleBody["']|class=["'][^"']*(?:article-body|article__body|story-body|post-content|entry-content|article-content|body-text|story-content)[^"']*["'])[^>]*>([\s\S]*?)<\/(?:main|section)>/i)?.[1] ||
       html.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i)?.[1] ||
-      html.match(/<(?:main|section|div)\b[^>]*(?:itemprop=["']articleBody["']|class=["'][^"']*(?:article-body|story-body|post-content|entry-content)[^"']*["'])[^>]*>([\s\S]*?)<\/(?:main|section|div)>/i)?.[1] ||
+      html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i)?.[1] ||
       '';
 
+    let blocks = extractStructuredBlocks(articleBlock);
+    const blockText = blocks.join(' ');
+    // JSON-LD articleBody is usually the cleanest full text; use it when the HTML extraction is thin.
+    if (structuredBody.length > blockText.length * 1.3) blocks = splitParagraphs(structuredBody);
+    if (!blocks.length) blocks = splitParagraphs(stripHtml(articleBlock).slice(0, 16000));
+
     const articleText = normalizeExtractedText(
-      (structuredBody || stripHtml(articleBlock) || stripHtml(html)).slice(0, 16000)
+      (blocks.map((block) => block.replace(/^(#{2,3}|>|-)\s+/, '')).join('\n\n') || structuredBody || stripHtml(html)).slice(0, 16000)
     );
 
-    const resolvedDescription = normalizeExtractedText(
-      description || articleText.slice(0, 450)
-    );
+    const resolvedDescription = normalizeExtractedText(description || articleText.slice(0, 450));
 
     return {
       description: resolvedDescription,
       images: extractPageImages(html, url, jsonLd, articleBlock),
       articleText,
+      blocks,
+      video: extractVideo(html, articleBlock, jsonLd, url),
+      language: declaredLanguage(html),
     };
   } catch {
-    return {
-      description: '',
-      images: [] as Array<{ url: string; alt?: string; caption?: string; source?: string }>,
-      articleText: '',
-    };
+    return empty;
   } finally {
     clearTimeout(timer);
   }
 }
 
-function fallbackEditorial(title: string, description: string, body: string) {
+const SEO_STOPWORDS = new Set('a an and are as at be been but by for from has have he her his in into is it its of on or over says said she that the their them they this to was were will with after before about amid new more than up down out who what when where why how not no amid could would should may might also just over under'.split(' '));
+
+/** Trims to a limit on a word boundary (no cut-off words in titles or snippets). */
+function trimToWords(value: string, max: number, ellipsis = true): string {
+  const text = normalizeExtractedText(value).replace(/\s+/g, ' ');
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max - 1);
+  const lastSpace = cut.lastIndexOf(' ');
+  return (lastSpace > max * 0.6 ? cut.slice(0, lastSpace) : cut).replace(/[,;:\-–—\s]+$/, '') + (ellipsis ? '…' : '');
+}
+
+/** Short, keyword-led slug without filler words, e.g. "fed-holds-rates-steady-inflation". */
+function seoSlug(value: string): string {
+  const words = slugify(value).split('-').filter(Boolean);
+  const meaningful = words.filter((word) => !SEO_STOPWORDS.has(word));
+  const chosen = (meaningful.length >= 3 ? meaningful : words).slice(0, 8);
+  return chosen.join('-').slice(0, 70).replace(/-+$/, '') || slugify(value);
+}
+
+function keywordsFrom(title: string, body: string): string[] {
+  const counts = new Map<string, number>();
+  const titleWords = new Set(
+    title.toLowerCase().replace(/[^a-z0-9\s-]/g, ' ').split(/\s+/).filter((w) => w.length > 3 && !SEO_STOPWORDS.has(w))
+  );
+  body.toLowerCase().replace(/[^a-z0-9\s-]/g, ' ').split(/\s+/)
+    .filter((w) => w.length > 3 && !SEO_STOPWORDS.has(w))
+    .forEach((w) => counts.set(w, (counts.get(w) || 0) + 1));
+  const ranked = [...counts.entries()]
+    .map(([word, count]) => [word, count + (titleWords.has(word) ? 5 : 0)] as const)
+    .sort((a, b) => b[1] - a[1])
+    .map(([word]) => word);
+  return [...new Set([...titleWords, ...ranked])].slice(0, 8);
+}
+
+function fallbackEditorial(title: string, description: string, body: string, blocks: string[] = []) {
   const cleanTitle = normalizeExtractedText(title);
-  const summary = normalizeExtractedText((description || body || cleanTitle).slice(0, 450));
-  const structuredBody = normalizeExtractedText((body || description || cleanTitle).slice(0, 7000));
-  const words = cleanTitle.toLowerCase().replace(/[^a-z0-9\s-]/g, ' ').split(/\s+/).filter((w) => w.length > 3);
-  const keywords = [...new Set(words)].slice(0, 8);
+  const summary = trimToWords(description || body || cleanTitle, 320);
+  const paragraphs = blocks.length ? blocks : splitParagraphs(body || description || cleanTitle);
+  const structuredBody = normalizeExtractedText(blocksToMarkdown(paragraphs).slice(0, 12000));
+  const keywords = keywordsFrom(cleanTitle, body);
   return {
     title: cleanTitle,
-    slug: slugify(cleanTitle),
+    slug: seoSlug(cleanTitle),
     executiveSummary: summary,
     structuredBody,
-    seoTitle: cleanTitle.slice(0, 65),
-    metaDescription: summary.slice(0, 160),
+    seoTitle: trimToWords(cleanTitle, 60, false),
+    metaDescription: trimToWords(description || body || cleanTitle, 155),
     keywords,
     tags: keywords.slice(0, 5),
     imageAlt: cleanTitle,
-    faq: [],
-    entities: [],
+    faq: [] as Array<{ question: string; answer: string }>,
+    entities: [] as string[],
   };
 }
 
-async function generateEditorial(title: string, description: string, body: string, sourceName: string, category: string) {
+async function generateEditorial(
+  title: string,
+  description: string,
+  body: string,
+  sourceName: string,
+  category: string,
+  blocks: string[] = []
+) {
+  const fallback = fallbackEditorial(title, description, body, blocks);
   const apiKey = clean(process.env.GEMINI_API_KEY);
-  if (!apiKey) return fallbackEditorial(title, description, body);
+  if (!apiKey) return fallback;
 
   const model = clean(process.env.GEMINI_MODEL) || 'gemini-2.5-flash';
   const prompt = [
-    'You are an English-language international news and SEO editor.',
-    'Use ONLY the supplied source facts. Do not invent facts, quotations, numbers, dates, people or reactions.',
-    'Rewrite the headline while preserving the exact event and meaning.',
-    'Return JSON only with: title, slug, executiveSummary, structuredBody, seoTitle, metaDescription, keywords, tags, imageAlt, faq, entities.',
-    'SEO title about 50-65 chars; meta description about 140-160 chars; 5-8 keywords; 3-6 tags.',
+    'You are a senior English-language news editor and SEO specialist for an international news site.',
+    'Write ONLY in English. If the source is in another language, translate faithfully into English.',
+    'Use ONLY facts in the supplied source material. Never invent facts, quotations, numbers, dates, names or reactions.',
+    'Return a single JSON object with these keys:',
+    '- title: a clear, specific headline (55-75 characters) that preserves the exact event and puts the main entity first. No clickbait, no ALL CAPS.',
+    '- slug: 3-7 lowercase words joined by hyphens, keyword-first, no stop words or dates.',
+    '- seoTitle: at most 60 characters, primary keyword near the start.',
+    '- metaDescription: 140-155 characters, a complete sentence summarising who/what/where, ending with a period.',
+    '- executiveSummary: 1-2 sentence standfirst (max 300 characters) answering the key question of the story.',
+    '- structuredBody: the full article as markdown, 350-900 words where the source supports it. Lead paragraph first (who, what, when, where). Short paragraphs of 2-4 sentences separated by blank lines. Add 2-4 descriptive "## " subheadings that contain relevant keywords. Use "- " bullet lists for key facts where useful and "> " for direct quotes that appear in the source. Do not repeat the headline. Do not add a conclusion that speculates.',
+    '- keywords: 5-8 search phrases readers would use (entities, places, topic).',
+    '- tags: 3-6 short topic tags.',
+    '- imageAlt: a literal description of what the lead image most likely shows, max 120 characters.',
+    '- faq: 0-3 objects {question, answer} answerable strictly from the source; return [] if not possible.',
+    '- entities: people, organisations and places mentioned.',
     'Source: ' + sourceName,
-    'Category: ' + category,
+    'Section: ' + category,
     'Original headline: ' + title,
     'Source description: ' + description,
-    'Source article text: ' + body.slice(0, 9000),
+    'Source article (structured):\n' + (blocks.length ? blocksToMarkdown(blocks) : body).slice(0, 12000),
   ].join('\n\n');
 
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 14000);
+    const timer = setTimeout(() => controller.abort(), 20000);
     const response = await fetch(
       'https://generativelanguage.googleapis.com/v1beta/models/' +
         encodeURIComponent(model) +
@@ -650,27 +840,47 @@ async function generateEditorial(title: string, description: string, body: strin
       }
     );
     clearTimeout(timer);
-    if (!response.ok) return fallbackEditorial(title, description, body);
+    if (!response.ok) return fallback;
     const payload: any = await response.json();
     const raw = payload?.candidates?.[0]?.content?.parts?.map((part: any) => part?.text || '').join('') || '';
     const parsed = JSON.parse(raw.replace(/^\s*```json\s*|\s*```\s*$/g, '').trim());
-    const fallback = fallbackEditorial(title, description, body);
+    const generatedBody = String(parsed.structuredBody || '').trim();
+    // Keep the AI copy only if it is English and at least as substantial as the extracted text.
+    const bodyOk = generatedBody.length >= Math.min(600, fallback.structuredBody.length * 0.6) && looksEnglish(generatedBody);
+    const generatedTitle = normalizeExtractedText(String(parsed.title || ''));
     return {
-      title: normalizeExtractedText(String(parsed.title || fallback.title)),
-      slug: slugify(String(parsed.slug || parsed.title || fallback.slug)),
-      executiveSummary: normalizeExtractedText(String(parsed.executiveSummary || fallback.executiveSummary)),
-      structuredBody: normalizeExtractedText(String(parsed.structuredBody || fallback.structuredBody)),
-      seoTitle: normalizeExtractedText(String(parsed.seoTitle || parsed.title || fallback.seoTitle)).slice(0, 70),
-      metaDescription: normalizeExtractedText(String(parsed.metaDescription || fallback.metaDescription)).slice(0, 180),
-      keywords: Array.isArray(parsed.keywords) ? parsed.keywords.filter(Boolean).slice(0, 12) : fallback.keywords,
-      tags: Array.isArray(parsed.tags) ? parsed.tags.filter(Boolean).slice(0, 10) : fallback.tags,
-      imageAlt: normalizeExtractedText(String(parsed.imageAlt || parsed.title || fallback.imageAlt)),
-      faq: Array.isArray(parsed.faq) ? parsed.faq.slice(0, 5) : [],
-      entities: Array.isArray(parsed.entities) ? parsed.entities.slice(0, 20) : [],
+      title: generatedTitle && looksEnglish(generatedTitle) ? generatedTitle : fallback.title,
+      slug: seoSlug(String(parsed.slug || parsed.title || fallback.slug)),
+      executiveSummary: trimToWords(String(parsed.executiveSummary || fallback.executiveSummary), 320),
+      structuredBody: bodyOk
+        ? generatedBody.replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n')
+        : fallback.structuredBody,
+      seoTitle: trimToWords(String(parsed.seoTitle || parsed.title || fallback.seoTitle), 60, false),
+      metaDescription: trimToWords(String(parsed.metaDescription || fallback.metaDescription), 160),
+      keywords: Array.isArray(parsed.keywords) ? parsed.keywords.map(String).filter(Boolean).slice(0, 10) : fallback.keywords,
+      tags: Array.isArray(parsed.tags) ? parsed.tags.map(String).filter(Boolean).slice(0, 8) : fallback.tags,
+      imageAlt: trimToWords(String(parsed.imageAlt || parsed.title || fallback.imageAlt), 125),
+      faq: Array.isArray(parsed.faq)
+        ? parsed.faq
+            .filter((item: any) => item?.question && item?.answer)
+            .map((item: any) => ({ question: String(item.question), answer: String(item.answer) }))
+            .slice(0, 3)
+        : [],
+      entities: Array.isArray(parsed.entities) ? parsed.entities.map(String).slice(0, 20) : [],
     };
   } catch {
-    return fallbackEditorial(title, description, body);
+    return fallback;
   }
+}
+
+/** Ensures every published slug is unique so URLs never collide. */
+async function uniqueSlug(db: ReturnType<typeof createClient>, slug: string, id: string): Promise<string> {
+  const existing = await db.execute({
+    sql: "SELECT 1 FROM newsroom_articles WHERE json_extract(payload, '$.translations.en.slug') = ? LIMIT 1",
+    args: [slug],
+  });
+  if (!existing.rows.length) return slug;
+  return (slug.slice(0, 62) + '-' + id.slice(-6)).toLowerCase();
 }
 
 async function latestAutomatedRunAt(db: ReturnType<typeof createClient>): Promise<number | null> {
@@ -750,6 +960,11 @@ async function runCycle(db: ReturnType<typeof createClient>, sourceId?: string, 
       diagnostics.push(diagnostic);
       try {
         const feed = await fetchFeed(source.rssUrl);
+        const feedLanguage = String((feed as any).language || '').toLowerCase();
+        if (feedLanguage && !feedLanguage.startsWith('en')) {
+          diagnostic.error = 'Feed language is "' + feedLanguage + '"; only English feeds are imported.';
+          return;
+        }
         const items = Array.isArray(feed.items) ? feed.items : [];
         diagnostic.fetchedItems = items.length;
         const fresh = items
@@ -775,35 +990,47 @@ async function runCycle(db: ReturnType<typeof createClient>, sourceId?: string, 
   let imported = 0;
   let published = 0;
   let review = 0;
+  let skippedNonEnglish = 0;
   const publishedUrls: string[] = [];
+  // Stop starting new imports well before the 60s function limit.
+  const deadline = Date.now() + 42_000;
+  const sourceCounts = new Map<string, number>();
 
-  for (const candidate of candidates) {
+  const processCandidate = async (candidate: any) => {
     const { source, item, diagnostic } = candidate;
     const originalUrl = String(item.link || '').trim();
     const normalized = normalizeUrl(originalUrl);
-    if (!originalUrl || existing.has(normalized)) continue;
+    if (!originalUrl || existing.has(normalized)) return;
+    existing.add(normalized);
 
     try {
       const page = await fetchPageMetadata(originalUrl);
       const feedDescription = extractFeedDescription(item);
-      const description = normalizeExtractedText(
-        page.description || feedDescription || String(item.title || '')
-      );
-      const sourceText = normalizeExtractedText(
-        page.articleText || feedDescription || description
-      );
+      const rawTitle = normalizeExtractedText(String(item.title || '').trim());
+      const description = normalizeExtractedText(page.description || feedDescription || rawTitle);
+      const sourceText = normalizeExtractedText(page.articleText || feedDescription || description);
+
+      // English edition only: skip pages declared or detected as another language.
+      const declared = page.language;
+      if ((declared && !declared.startsWith('en')) || !looksEnglish(rawTitle + ' ' + sourceText.slice(0, 2000))) {
+        skippedNonEnglish += 1;
+        diagnostic.error = diagnostic.error || 'Skipped non-English item(s).';
+        return;
+      }
 
       if (sourceText.length < 80) {
         diagnostic.error = diagnostic.error || 'Skipped because less than 80 characters of verifiable source text were available.';
-        continue;
+        return;
       }
 
+      const blocks = page.blocks && page.blocks.length ? page.blocks : splitParagraphs(sourceText);
       const editorial = await generateEditorial(
-        normalizeExtractedText(String(item.title || '').trim()),
+        rawTitle,
         description,
         sourceText,
         String(source.name || 'News Source'),
-        String(source.category || 'world')
+        String(source.category || 'world'),
+        blocks
       );
 
       const now = new Date().toISOString();
@@ -818,10 +1045,15 @@ async function runCycle(db: ReturnType<typeof createClient>, sourceId?: string, 
         const key = imageKey(asset.url);
         if (imageSeen.has(key)) return;
         imageSeen.add(key);
-        mergedImages.push(asset);
+        mergedImages.push({ ...asset, alt: asset.alt || editorial.imageAlt });
       });
-      const image = mergedImages[0]?.url || '';
+      const image = mergedImages[0]?.url || page.video?.thumbnail || '';
       const id = 'wire-' + Date.now() + '-' + crypto.randomBytes(4).toString('hex');
+      const slug = await uniqueSlug(db, editorial.slug, id);
+      const bodyWords = editorial.structuredBody.split(/\s+/).filter(Boolean).length;
+      // Very short items stay readable on-site but are kept out of search indexes (thin content).
+      const thin = bodyWords < 120;
+      const video = page.video;
       const article = {
         id,
         category: String(source.category || 'world'),
@@ -829,10 +1061,11 @@ async function runCycle(db: ReturnType<typeof createClient>, sourceId?: string, 
         originalSource: String(source.name || 'News Source'),
         originalUrl,
         originalDescription: description,
+        sourceLanguage: 'en',
         officialImageUrl: image || undefined,
         image,
-        images: mergedImages,
-        imageCredit: image ? 'Upstream editorial image' : 'News Discover',
+        images: mergedImages.slice(0, 12),
+        imageCredit: image ? String(source.name || 'Upstream editorial image') : 'News Discover',
         imageProvenance: image ? 'Extracted from source/feed metadata' : 'No source image available',
         imageLicense: image ? 'Upstream editorial media; verify publishing rights before monetized use' : 'Not applicable',
         status: 'published',
@@ -844,11 +1077,12 @@ async function runCycle(db: ReturnType<typeof createClient>, sourceId?: string, 
         publishedAt,
         updatedAt: now,
         byline: 'News Discover International Desk',
+        seoNoIndex: thin || undefined,
         translations: {
           en: {
             language: 'en',
             title: editorial.title,
-            slug: editorial.slug,
+            slug,
             executiveSummary: editorial.executiveSummary,
             structuredBody: editorial.structuredBody,
             seoTitle: editorial.seoTitle,
@@ -861,32 +1095,49 @@ async function runCycle(db: ReturnType<typeof createClient>, sourceId?: string, 
             entities: editorial.entities,
           },
         },
-        hasVideo: false,
+        hasVideo: Boolean(video),
+        videoIframeUrl: video?.embedUrl || undefined,
+        videoUrl: video?.pageUrl || undefined,
+        videoThumbnail: video?.thumbnail || undefined,
       };
 
       await db.execute({
         sql: 'INSERT INTO newsroom_articles (id, original_url, category, status, published_at, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?, ?)',
         args: [id, originalUrl, article.category, article.status, publishedAt, now, JSON.stringify(article)],
       });
-      publishedUrls.push(...buildPublishedArticleUrls(article));
-      existing.add(normalized);
+      if (!thin) publishedUrls.push(...buildPublishedArticleUrls(article));
       imported += 1;
       published += 1;
       diagnostic.imported += 1;
-
-      const updatedSource = {
-        ...source,
-        lastImport: now,
-        lastError: null,
-        articlesCount: Number(source.articlesCount || 0) + diagnostic.imported,
-      };
-      await db.execute({
-        sql: 'INSERT INTO newsroom_sources (id, payload) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload',
-        args: [source.id, JSON.stringify(updatedSource)],
-      });
+      sourceCounts.set(source.id, (sourceCounts.get(source.id) || 0) + 1);
     } catch (error: any) {
       diagnostic.error = error?.message || String(error);
     }
+  };
+
+  // Small worker pool: a few pages fetched in parallel, within the time budget.
+  const queue = [...candidates];
+  const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
+    while (queue.length && Date.now() < deadline) {
+      await processCandidate(queue.shift());
+    }
+  });
+  await Promise.all(workers);
+
+  // One source-stat write per source instead of one per article.
+  for (const source of sources) {
+    const added = sourceCounts.get(source.id) || 0;
+    if (!added) continue;
+    const updatedSource = {
+      ...source,
+      lastImport: new Date().toISOString(),
+      lastError: null,
+      articlesCount: Number(source.articlesCount || 0) + added,
+    };
+    await db.execute({
+      sql: 'INSERT INTO newsroom_sources (id, payload) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload',
+      args: [source.id, JSON.stringify(updatedSource)],
+    });
   }
 
   const indexingResult = publishedUrls.length
@@ -920,6 +1171,7 @@ async function runCycle(db: ReturnType<typeof createClient>, sourceId?: string, 
     sourceDiagnostics: diagnostics,
     persistenceProvider: 'turso',
     hasMore: false,
+    skippedNonEnglish,
     lookbackMinutes: Math.round(lookbackMs / 60000),
     indexing: indexingResult,
     message: imported

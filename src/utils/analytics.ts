@@ -85,6 +85,18 @@ class AnalyticsService {
     }
   }
 
+  /** Single-page navigation: report a virtual page view to gtag (GA4). */
+  public trackPageView(path: string, title: string) {
+    const gtag = (window as any).gtag;
+    if (typeof gtag === 'function') {
+      gtag('event', 'page_view', {
+        page_path: path,
+        page_title: title,
+        page_location: window.location.href,
+      });
+    }
+  }
+
   public trackArticleView(articleId: string, title: string, category: string, lang: LanguageCode) {
     this.trackedScrollMilestones.clear();
     this.track({
