@@ -1,0 +1,18 @@
+# Netlify build settings. API routes are served by netlify/functions/api.mts,
+# which reuses the handlers in /api and the rewrite table in vercel.json.
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "24"
+
+[functions]
+  node_bundler = "esbuild"
+  included_files = ["vercel.json"]
+
+# Single-page app fallback for client-side routes such as /news/:category/:slug.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
