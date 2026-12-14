@@ -43,9 +43,33 @@ function verifySignature(rawBody: string, provided: string): boolean {
 }
 
 function privateKeyFromEnv(): string {
-  return clean(process.env.GOOGLE_INDEXING_PRIVATE_KEY)
-    .replace(/\\n/g, '\n')
-    .replace(/\r\n/g, '\n');
+  // Accepts the key however it was pasted into the environment: raw PEM, PEM with
+  // literal "\n" (or "\\n") escapes, wrapped in quotes, the whole service-account
+  // JSON, or base64 of either. Rebuilds a clean PEM so Node's crypto can read it.
+  let raw = String(process.env.GOOGLE_INDEXING_PRIVATE_KEY || '').trim();
+  if (!raw) return '';
+  if (!raw.includes('PRIVATE KEY') && /^[A-Za-z0-9+/=\s]+$/.test(raw)) {
+    try {
+      const decoded = Buffer.from(raw, 'base64').toString('utf8');
+      if (decoded.includes('PRIVATE KEY')) raw = decoded;
+    } catch {
+      // not base64
+    }
+  }
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.private_key === 'string') raw = parsed.private_key;
+    } catch {
+      // not JSON
+    }
+  }
+  const text = raw.replace(/\\\\n/g, '\n').replace(/\\n/g, '\n').replace(/\\r/g, '').replace(/\r/g, '');
+  const match = text.match(/-----BEGIN ([A-Z ]*PRIVATE KEY)-----([\s\S]*?)-----END \1-----/);
+  if (!match) return clean(text);
+  const body = match[2].replace(/[^A-Za-z0-9+/=]/g, '');
+  const lines = body.match(/.{1,64}/g) || [];
+  return `-----BEGIN ${match[1]}-----\n${lines.join('\n')}\n-----END ${match[1]}-----\n`;
 }
 
 async function fetchWithTimeout(input: string, init: RequestInit, timeoutMs = 10000) {
