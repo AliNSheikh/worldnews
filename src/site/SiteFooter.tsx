@@ -15,9 +15,8 @@ export const SiteFooter: React.FC<SiteFooterProps> = ({ settings, categories, on
     <footer className="mt-16 bg-slate-950 text-slate-300">
       <div className="mx-auto max-w-7xl px-4 sm:px-6 py-12 grid gap-10 md:grid-cols-12">
         <div className="md:col-span-4">
-          <Link href="/" className="inline-flex items-center gap-2">
-            <img src="/icon.svg" alt="" width={32} height={32} className="h-8 w-8" />
-            <span className="headline text-2xl !text-white">{siteName}</span>
+          <Link href="/" className="inline-flex items-center" aria-label={siteName + ' home'}>
+            <img src="/logo-white.svg" alt={siteName} width={363} height={64} className="h-9 w-auto" />
           </Link>
           <p className="mt-3 text-sm leading-relaxed text-slate-400 max-w-sm">
             {settings.footerText?.en || settings.descriptions?.en || 'Independent, source-linked coverage of world news, politics, business, technology, health, sport and culture.'}

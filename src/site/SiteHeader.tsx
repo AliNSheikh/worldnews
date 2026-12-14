@@ -79,10 +79,7 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({ settings, categories, ac
             {settings.logoImage ? (
               <img src={settings.logoImage} alt={siteName} className="h-8 sm:h-10 w-auto max-w-[200px] object-contain" />
             ) : (
-              <>
-                <img src="/icon.svg" alt="" width={32} height={32} className="h-7 w-7 sm:h-8 sm:w-8" />
-                <span className="headline text-[1.35rem] sm:text-[1.7rem] leading-none tracking-tight truncate">{siteName}</span>
-              </>
+              <img src="/logo.svg" alt={siteName} width={363} height={64} className="h-8 sm:h-10 w-auto" />
             )}
           </Link>
         </div>
@@ -118,7 +115,7 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({ settings, categories, ac
           <button type="button" className="absolute inset-0 bg-slate-950/40" aria-label="Close menu" onClick={() => setMenuOpen(false)} />
           <div className="absolute inset-y-0 left-0 w-[85%] max-w-xs bg-white shadow-xl flex flex-col">
             <div className="flex items-center justify-between px-4 h-14 border-b border-slate-200">
-              <span className="headline text-xl">{siteName}</span>
+              <img src="/logo.svg" alt={siteName} width={363} height={64} className="h-8 w-auto" />
               <button type="button" onClick={() => setMenuOpen(false)} className="p-2 rounded-md hover:bg-slate-100" aria-label="Close menu">
                 <X className="h-5 w-5" />
               </button>

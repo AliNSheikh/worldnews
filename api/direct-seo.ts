@@ -194,6 +194,12 @@ function robots(origin: string): string {
 
 let shellCache: string | null = null;
 
+function requestOrigin(req: any): string {
+  const proto = String(req.headers?.['x-forwarded-proto'] || 'https').split(',')[0].trim();
+  const host = String(req.headers?.['x-forwarded-host'] || req.headers?.host || '').split(',')[0].trim();
+  return host ? proto + '://' + host : siteOrigin(req);
+}
+
 async function loadShell(origin: string): Promise<string> {
   if (shellCache) return shellCache;
   const candidates = [
@@ -336,7 +342,9 @@ function organizationLd(origin: string, settings: any) {
     url: origin + '/',
     logo: {
       '@type': 'ImageObject',
-      url: settings?.logoImage || settings?.faviconImage || origin + '/icon-512.png',
+      url: origin + '/logo-600x60.png',
+      width: 600,
+      height: 60,
     },
     sameAs: Object.values(settings?.socialLinks || {}).filter((value) => /^https?:\/\//i.test(String(value))),
   };
@@ -362,7 +370,9 @@ async function renderPage(req: any, res: any, rawPath: string) {
     .sort((a: any, b: any) => Number(a.sortOrder || 0) - Number(b.sortOrder || 0));
   const origin = siteOrigin(req, settings);
   const siteName = settings?.names?.en || 'News Discover';
-  const shell = await loadShell(origin);
+  // Load the shell from this same deployment (never the configured production URL),
+  // so preview builds and rollouts always reference their own asset files.
+  const shell = await loadShell(requestOrigin(req));
   const pathname = ('/' + String(rawPath || '/').replace(/^\/+/, '')).replace(/\/+$/, '') || '/';
   const parts = pathname.split('/').filter(Boolean).map((part) => {
     try { return decodeURIComponent(part); } catch { return part; }
@@ -401,7 +411,7 @@ async function renderPage(req: any, res: any, rawPath: string) {
       description,
       canonical: origin + '/',
       robots: indexRobots,
-      image: cards[0]?.image || undefined,
+      image: origin + '/og-default.png',
       jsonLd: [
         {
           '@context': 'https://schema.org',
@@ -635,7 +645,7 @@ export default async function handler(req: any, res: any) {
       } catch (renderError) {
         // Never take the site down: fall back to the client-rendered app shell.
         console.error('[direct-seo] page render failed, serving app shell', renderError);
-        const shell = await loadShell(siteOrigin(req));
+        const shell = await loadShell(requestOrigin(req));
         return send(res, 200, 'text/html; charset=utf-8', shell, 'no-store');
       }
     }

@@ -104,7 +104,7 @@ export const HomePage: React.FC<HomePageProps> = ({ settings, categories }) => {
       description: settings.homepageSeoDescription || settings.descriptions?.en || 'Latest international news.',
       path: '/',
       origin: settings.siteUrl,
-      image: top?.[0]?.image,
+      image: siteOrigin(settings.siteUrl) + '/og-default.png',
       jsonLd: [
         {
           '@context': 'https://schema.org',
