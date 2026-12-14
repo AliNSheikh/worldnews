@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   FileText,
   Sparkles,
@@ -296,15 +296,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const match =
           Object.values(art.translations).some(
             (t) =>
-              t.title.toLowerCase().includes(q) ||
-              t.executiveSummary.toLowerCase().includes(q) ||
-              t.structuredBody.toLowerCase().includes(q) ||
-              t.metaDescription.toLowerCase().includes(q) ||
+              (t.title || '').toLowerCase().includes(q) ||
+              (t.executiveSummary || '').toLowerCase().includes(q) ||
+              (t.structuredBody || '').toLowerCase().includes(q) ||
+              (t.metaDescription || '').toLowerCase().includes(q) ||
               (t.keywords || []).some((keyword) => keyword.toLowerCase().includes(q))
           ) ||
-          art.byline.toLowerCase().includes(q) ||
-          art.originalSource.toLowerCase().includes(q) ||
-          art.originalUrl.toLowerCase().includes(q);
+          (art.byline || '').toLowerCase().includes(q) ||
+          (art.originalSource || '').toLowerCase().includes(q) ||
+          (art.originalUrl || '').toLowerCase().includes(q);
         if (!match) return false;
       }
       return true;
@@ -314,6 +314,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const bTime = new Date(b.publishedAt).getTime();
       return dateSort === 'newest' ? bTime - aTime : aTime - bTime;
     });
+
+  // Render the table in pages so thousands of rows never block the browser.
+  const [visibleRows, setVisibleRows] = useState(50);
+  useEffect(() => setVisibleRows(50), [searchQuery, categoryFilter, statusFilter, sourceFilter, dateSort]);
+  const pagedArticles = filteredArticles.slice(0, visibleRows);
+
+  const stats = useMemo(() => {
+    const dayAgo = Date.now() - 24 * 60 * 60 * 1000;
+    const published = articles.filter((art) => art.status === 'published');
+    const seoIssues = (art: Article) => {
+      const t = art.translations?.en;
+      const issues: string[] = [];
+      if (!art.image) issues.push('No image');
+      const meta = (t?.metaDescription || '').length;
+      if (meta < 70 || meta > 170) issues.push('Meta description length');
+      if (!t?.keywords?.length) issues.push('No keywords');
+      if ((t?.structuredBody || '').split(/\s+/).filter(Boolean).length < 120) issues.push('Thin content');
+      return issues;
+    };
+    return {
+      published: published.length,
+      today: published.filter((art) => new Date(art.publishedAt).getTime() >= dayAgo).length,
+      withVideo: published.filter((art) => art.hasVideo || art.videoIframeUrl).length,
+      needsSeo: published.filter((art) => seoIssues(art).length > 0).length,
+      activeSources: sources.filter((source) => source.isActive !== false).length,
+      lastCrawl: logs[0]?.completedAt || logs[0]?.startedAt || null,
+      seoIssues,
+    };
+  }, [articles, sources, logs]);
 
   const handleSaveArticle = async (articleData: Partial<Article>) => {
     try {
@@ -441,11 +470,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               className="flex items-center gap-1.5 text-xs font-semibold text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
             >
               <ArrowLeft className="w-4 h-4 rtl:rotate-180" />
-              <span>Exit to Public News</span>
+              <span>Back to site</span>
             </button>
             <div className="h-4 w-px bg-slate-700" />
             <div className="flex items-baseline gap-2">
-              <span className="font-black text-lg tracking-tight text-white">WORLD NEWS</span>
+              <span className="font-black text-lg tracking-tight text-white">{settings.names?.en || 'News Discover'}</span>
               <span className="text-xs font-semibold text-sky-400 uppercase tracking-widest">
                 CMS NEWSROOM
               </span>
@@ -550,16 +579,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {/* TAB 1: ARTICLES LIST */}
         {activeTab === 'articles' && (
           <div className="space-y-6">
-            <div className="bg-slate-900 border border-sky-800/40 rounded-2xl p-5 text-white shadow-sm">
-              <div className="flex items-start gap-3">
-                <Rss className="w-5 h-5 text-sky-400 mt-0.5" />
-                <div>
-                  <h3 className="font-bold text-sm sm:text-base text-white">Source-direct publishing mode</h3>
-                  <p className="text-xs text-slate-300 mt-1 leading-relaxed">
-                    News Discover stores fetched article content, source metadata, publication dates, and SEO fields directly in Turso. Use the search box and filters below to find, edit, or delete any stored article.
-                  </p>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+              {[
+                { label: 'Published', value: stats.published.toLocaleString(), tone: 'text-slate-900' },
+                { label: 'Last 24 hours', value: stats.today.toLocaleString(), tone: 'text-emerald-700' },
+                { label: 'With video', value: stats.withVideo.toLocaleString(), tone: 'text-sky-700' },
+                { label: 'Need SEO fixes', value: stats.needsSeo.toLocaleString(), tone: stats.needsSeo ? 'text-amber-700' : 'text-emerald-700' },
+                { label: 'Active feeds', value: stats.activeSources.toLocaleString(), tone: 'text-slate-900' },
+                {
+                  label: 'Last crawl',
+                  value: stats.lastCrawl
+                    ? new Date(stats.lastCrawl).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                    : '—',
+                  tone: 'text-slate-900',
+                },
+              ].map((item) => (
+                <div key={item.label} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">{item.label}</div>
+                  <div className={`mt-1 text-2xl font-black tabular-nums ${item.tone}`}>{item.value}</div>
                 </div>
-              </div>
+              ))}
             </div>
 
             {/* Filter toolbar */}
@@ -665,7 +704,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <th className="py-3 px-4 text-start">Original Source & Link</th>
                       <th className="py-3 px-4 text-start">Type</th>
                       <th className="py-3 px-4 text-start">Status</th>
-                      <th className="py-3 px-4 text-start">Editions</th>
+                      <th className="py-3 px-4 text-start">SEO</th>
                       <th className="py-3 px-4 text-start">Views</th>
                       <th className="py-3 px-4 text-start">Published</th>
                       <th className="py-3 px-4 text-end">Actions</th>
@@ -679,9 +718,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </td>
                       </tr>
                     ) : (
-                      filteredArticles.map((art) => {
+                      pagedArticles.map((art) => {
                         const enTitle = art.translations.en?.title || Object.values(art.translations)[0]?.title;
-                        const transCount = Object.keys(art.translations).length;
+                        const issues = stats.seoIssues(art);
 
                         return (
                           <tr key={art.id} className="hover:bg-slate-50/70 transition-colors">
@@ -804,11 +843,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               </span>
                             </td>
 
-                            <td className="py-3 px-4 font-mono text-[11px]">
-                              <span className="inline-flex items-center gap-1 text-slate-600">
-                                <Globe className="w-3 h-3 text-slate-400" />
-                                {transCount}/5
-                              </span>
+                            <td className="py-3 px-4 text-[11px]">
+                              {issues.length === 0 ? (
+                                <span className="inline-flex items-center gap-1 whitespace-nowrap rounded bg-emerald-50 px-2 py-0.5 font-bold text-emerald-700">
+                                  <CheckCircle2 className="w-3 h-3" /> Good
+                                </span>
+                              ) : (
+                                <span
+                                  className="inline-flex items-center gap-1 whitespace-nowrap rounded bg-amber-50 px-2 py-0.5 font-bold text-amber-800"
+                                  title={issues.join(', ')}
+                                >
+                                  <AlertTriangle className="w-3 h-3" /> {issues.length} issue{issues.length > 1 ? 's' : ''}
+                                </span>
+                              )}
                             </td>
 
                             <td className="py-3 px-4 font-mono text-slate-600">
@@ -889,6 +936,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     )}
                   </tbody>
                 </table>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 px-4 py-3 text-xs text-slate-500">
+                <span>
+                  Showing {Math.min(visibleRows, filteredArticles.length).toLocaleString()} of {filteredArticles.length.toLocaleString()} articles
+                </span>
+                {visibleRows < filteredArticles.length && (
+                  <button
+                    type="button"
+                    onClick={() => setVisibleRows((count) => count + 50)}
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Show 50 more
+                  </button>
+                )}
               </div>
             </div>
           </div>

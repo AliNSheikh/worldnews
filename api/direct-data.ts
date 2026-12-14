@@ -1,5 +1,14 @@
 import crypto from 'crypto';
 import { createClient } from '@libsql/client';
+import {
+  CARD_COLUMNS,
+  PUBLISHED_ORDER,
+  connection as sharedConnection,
+  ensureSchemaOnce,
+  findArticleBySlugOrId,
+  relatedCards,
+  rowToCard,
+} from './_shared/news.js';
 
 export const maxDuration = 30;
 const COOKIE = 'world_news_admin_session';
@@ -71,12 +80,15 @@ function clean(value: string | undefined): string {
   return String(value || '').trim().replace(/^['"]+|['"]+$/g, '');
 }
 
-function json(res: any, status: number, value: unknown) {
+function json(res: any, status: number, value: unknown, cache = 'no-store, max-age=0') {
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store, max-age=0');
+  res.setHeader('Cache-Control', status === 200 ? cache : 'no-store, max-age=0');
   res.end(JSON.stringify(value));
 }
+
+/** Public, read-only responses are cached at Vercel's edge and refreshed in the background. */
+const PUBLIC_CACHE = 'public, max-age=0, s-maxage=60, stale-while-revalidate=600';
 
 function cookieMap(header = ''): Record<string, string> {
   return Object.fromEntries(
@@ -139,41 +151,18 @@ function normalizeError(error: unknown) {
 }
 
 function connection() {
-  const url = clean(process.env.TURSO_DATABASE_URL);
-  const authToken = clean(process.env.TURSO_AUTH_TOKEN || process.env.TURSO_DATABASE_AUTH_TOKEN);
-  if (!url || !authToken) {
-    throw new Error('TURSO_DATABASE_URL and TURSO_AUTH_TOKEN are required.');
-  }
-  return createClient({ url, authToken });
+  return sharedConnection();
 }
 
 async function ensureSchema(db: ReturnType<typeof createClient>) {
-  await db.batch(
-    [
-      `CREATE TABLE IF NOT EXISTS newsroom_articles (
-        id TEXT PRIMARY KEY,
-        original_url TEXT,
-        category TEXT,
-        status TEXT,
-        published_at TEXT,
-        updated_at TEXT,
-        payload TEXT NOT NULL
-      )`,
-      'CREATE INDEX IF NOT EXISTS idx_newsroom_articles_original_url ON newsroom_articles(original_url)',
-      'CREATE INDEX IF NOT EXISTS idx_newsroom_articles_category ON newsroom_articles(category)',
-      'CREATE INDEX IF NOT EXISTS idx_newsroom_articles_status ON newsroom_articles(status)',
-      'CREATE INDEX IF NOT EXISTS idx_newsroom_articles_published_at ON newsroom_articles(published_at DESC)',
-      'CREATE TABLE IF NOT EXISTS newsroom_categories (id TEXT PRIMARY KEY, payload TEXT NOT NULL)',
-      'CREATE TABLE IF NOT EXISTS newsroom_sources (id TEXT PRIMARY KEY, payload TEXT NOT NULL)',
-      'CREATE TABLE IF NOT EXISTS newsroom_comments (id TEXT PRIMARY KEY, payload TEXT NOT NULL)',
-      'CREATE TABLE IF NOT EXISTS newsroom_logs (id TEXT PRIMARY KEY, payload TEXT NOT NULL)',
-      'CREATE TABLE IF NOT EXISTS newsroom_settings (id TEXT PRIMARY KEY, payload TEXT NOT NULL)',
-    ],
-    'write'
-  );
+  await ensureSchemaOnce(db);
 }
 
+let defaultsReady = false;
+
 async function ensureMinimumDefaults(db: ReturnType<typeof createClient>) {
+  if (defaultsReady) return;
+  defaultsReady = true;
   const categoriesResult = await db.execute('SELECT COUNT(*) AS total FROM newsroom_categories');
   if (Number(categoriesResult.rows[0]?.total || 0) === 0) {
     const names = [
@@ -381,43 +370,70 @@ export default async function handler(req: any, res: any) {
     if (resource === 'articles') {
       if (method === 'GET') {
         stage = 'read-articles';
+        const admin = isAdmin(req);
+        const publicCache = admin ? 'no-store, max-age=0' : PUBLIC_CACHE;
+
         if (id) {
-          let result = await db.execute({ sql: 'SELECT payload FROM newsroom_articles WHERE id = ? LIMIT 1', args: [id] });
-          if (result.rows.length) return json(res, 200, parsePayload(result.rows[0].payload));
-          const all = await listPayloads(db, 'newsroom_articles');
-          const bySlug = all.find((article: any) => article?.translations?.en?.slug === id);
-          return json(res, bySlug ? 200 : 404, bySlug || { error: 'Article not found.' });
+          const found = await findArticleBySlugOrId(db, id);
+          if (!found || (!admin && found.status !== 'published')) {
+            return json(res, 404, { error: 'Article not found.' });
+          }
+          if (url.searchParams.get('withRelated') === '1') {
+            const related = await relatedCards(db, found, 4);
+            return json(res, 200, { article: found, related }, publicCache);
+          }
+          return json(res, 200, found, publicCache);
         }
 
-        const status = url.searchParams.get('status');
+        // Suggested reads for an article: /api/articles?related=<id or slug>
+        const relatedKey = url.searchParams.get('related');
+        if (relatedKey) {
+          const base = await findArticleBySlugOrId(db, relatedKey);
+          if (!base) return json(res, 404, { error: 'Article not found.' });
+          const count = Math.max(1, Math.min(12, Number(url.searchParams.get('limit') || 4)));
+          return json(res, 200, await relatedCards(db, base, count), publicCache);
+        }
+
+        // Anonymous visitors only ever see published stories.
+        const status = admin ? url.searchParams.get('status') : 'published';
         const category = url.searchParams.get('category');
         const source = url.searchParams.get('source');
+        const exclude = String(url.searchParams.get('exclude') || '').split(',').filter(Boolean).slice(0, 50);
         const search = String(url.searchParams.get('search') || '').trim().toLowerCase();
         const sort = url.searchParams.get('sort') === 'oldest' ? 'oldest' : 'newest';
-        const limit = Math.max(1, Math.min(5000, Number(url.searchParams.get('limit') || 100)));
+        const cards = url.searchParams.get('fields') === 'card';
+        const limit = Math.max(1, Math.min(admin ? 2000 : 60, Number(url.searchParams.get('limit') || 24)));
         const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
 
         const clauses: string[] = [];
         const args: any[] = [];
         if (status) { clauses.push('status = ?'); args.push(status); }
         if (category && category !== 'all') { clauses.push('category = ?'); args.push(category); }
-        const where = clauses.length ? ' WHERE ' + clauses.join(' AND ') : '';
-        const order = sort === 'oldest' ? 'ASC' : 'DESC';
-        const result = await db.execute({
-          sql: 'SELECT payload FROM newsroom_articles' + where + ' ORDER BY datetime(coalesce(published_at, updated_at)) ' + order + ' LIMIT 5000',
-          args,
-        });
-        let items = result.rows.map((row: any) => parsePayload(row.payload));
-        if (source && source !== 'all') items = items.filter((article: any) => article.originalSource === source);
-        if (search) {
-          items = items.filter((article: any) => {
-            const t = article?.translations?.en || {};
-            return String(t.title || '').toLowerCase().includes(search) ||
-              String(t.executiveSummary || '').toLowerCase().includes(search) ||
-              String(article.originalSource || '').toLowerCase().includes(search);
-          });
+        if (source && source !== 'all') {
+          clauses.push("json_extract(payload, '$.originalSource') = ?");
+          args.push(source);
         }
-        return json(res, 200, items.slice(offset, offset + limit));
+        if (exclude.length) {
+          clauses.push('id NOT IN (' + exclude.map(() => '?').join(',') + ')');
+          args.push(...exclude);
+        }
+        if (search) {
+          clauses.push(
+            "(lower(json_extract(payload, '$.translations.en.title')) LIKE ? OR lower(json_extract(payload, '$.translations.en.executiveSummary')) LIKE ? OR lower(json_extract(payload, '$.originalSource')) LIKE ?)"
+          );
+          const pattern = '%' + search.replace(/[%_]/g, ' ') + '%';
+          args.push(pattern, pattern, pattern);
+        }
+        const where = clauses.length ? ' WHERE ' + clauses.join(' AND ') : '';
+        const order = sort === 'oldest' ? 'ORDER BY published_at ASC' : PUBLISHED_ORDER;
+        const result = await db.execute({
+          sql: 'SELECT ' + (cards ? CARD_COLUMNS : 'payload') + ' FROM newsroom_articles' + where + ' ' + order + ' LIMIT ? OFFSET ?',
+          args: [...args, limit, offset],
+        });
+        const items = cards
+          ? result.rows.map(rowToCard)
+          : result.rows.map((row: any) => parsePayload(row.payload));
+        return json(res, 200, items, publicCache);
       }
 
       if (method === 'POST') {
@@ -462,9 +478,9 @@ export default async function handler(req: any, res: any) {
         items.sort((a: any, b: any) => Number(a.sortOrder || 0) - Number(b.sortOrder || 0));
         if (id) {
           const found = items.find((item: any) => item.id === id || item.slug === id);
-          return json(res, found ? 200 : 404, found || { error: 'Category not found.' });
+          return json(res, found ? 200 : 404, found || { error: 'Category not found.' }, PUBLIC_CACHE);
         }
-        return json(res, 200, items);
+        return json(res, 200, items, isAdmin(req) ? undefined : PUBLIC_CACHE);
       }
 
       if ((method === 'PUT' || method === 'PATCH') && id) {
@@ -485,7 +501,12 @@ export default async function handler(req: any, res: any) {
       if (method === 'GET') {
         stage = 'read-settings';
         const result = await db.execute("SELECT payload FROM newsroom_settings WHERE id = 'default' LIMIT 1");
-        return json(res, result.rows.length ? 200 : 404, result.rows.length ? parsePayload(result.rows[0].payload) : { error: 'Settings not found.' });
+        return json(
+          res,
+          result.rows.length ? 200 : 404,
+          result.rows.length ? parsePayload(result.rows[0].payload) : { error: 'Settings not found.' },
+          isAdmin(req) ? undefined : PUBLIC_CACHE
+        );
       }
 
       if (method === 'PUT' || method === 'PATCH' || method === 'POST') {
@@ -516,6 +537,8 @@ export default async function handler(req: any, res: any) {
         const status = url.searchParams.get('status');
         if (articleId) items = items.filter((item: any) => item.articleId === articleId);
         if (status) items = items.filter((item: any) => item.moderationStatus === status);
+        // Visitors only see approved comments; the moderation queue is admin-only.
+        if (!isAdmin(req)) items = items.filter((item: any) => item.moderationStatus === 'approved');
         items.sort((a: any, b: any) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
         return json(res, 200, items);
       }

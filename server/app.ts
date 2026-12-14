@@ -989,7 +989,8 @@ export async function createApp(options: { serveFrontend?: boolean } = {}) {
       const distPath = path.join(process.cwd(), 'dist');
       app.use(express.static(distPath));
       app.get('*', (_req, res) => {
-        res.sendFile(path.join(distPath, 'index.html'));
+        // The production build renames index.html to app-shell.html (see scripts/finalize-build.mjs).
+        res.sendFile(path.join(distPath, 'app-shell.html'));
       });
     }
   }
