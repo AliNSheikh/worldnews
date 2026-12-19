@@ -3,7 +3,7 @@
 # Deploy command: npx wrangler deploy
 # Secrets (TURSO_*, ADMIN_*, CRON_SECRET, ...) are set in the Cloudflare
 # dashboard, never here.
-name = "newsdiscover"
+name = "worldnews"
 main = "worker/index.ts"
 compatibility_date = "2026-12-01"
 compatibility_flags = ["nodejs_compat"]

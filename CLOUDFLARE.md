@@ -23,7 +23,7 @@ Cloudflare dashboard → **Workers & Pages** → **Create** → **Import a repos
 
 | Setting | Value |
 | --- | --- |
-| Project name | `newsdiscover` (must match `name` in `wrangler.toml`) |
+| Project name | `worldnews` (must match `name` in `wrangler.toml`) |
 | Production branch | `main` |
 | Build command | `npm run build:cloudflare` |
 | Deploy command | `npx wrangler deploy` |
@@ -46,7 +46,7 @@ Worker → **Settings** → **Variables and Secrets**. Add each as a **Secret**:
 **Settings → Build → Variables and secrets** instead.
 
 Then open **Deployments** and retry the latest build, and check
-`https://newsdiscover.<your-subdomain>.workers.dev/api/health`.
+`https://worldnews.<your-subdomain>.workers.dev/api/health`.
 
 ## 3. Move the domain
 
