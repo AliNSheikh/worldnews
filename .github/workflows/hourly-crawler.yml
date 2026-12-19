@@ -9,7 +9,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: news-discover-hourly-crawler
@@ -18,53 +17,30 @@ concurrency:
 jobs:
   crawl:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - name: Run hourly crawler with GitHub OIDC
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      # The crawl runs here rather than on the web host: a full crawl makes more
+      # outgoing requests than Cloudflare's free plan allows in one request.
+      # The handler skips the run if the last one was under ~50 minutes ago.
+      - name: Run hourly crawler
         env:
-          SITE_URL: ${{ vars.NEWS_DISCOVER_URL || 'https://www.newsdiscover.org' }}
-        run: |
-          set -euo pipefail
-
-          SITE_URL="${SITE_URL%/}"
-          RESPONSE_FILE="$(mktemp)"
-          OIDC_FILE="$(mktemp)"
-
-          curl             --fail-with-body             --silent             --show-error             --location             --max-time 30             --header "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"             "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=newsdiscover.org"             > "$OIDC_FILE"
-
-          OIDC_TOKEN="$(python - "$OIDC_FILE" <<'PY'
-          import json, sys
-          with open(sys.argv[1], "r", encoding="utf-8") as fh:
-              payload = json.load(fh)
-          token = payload.get("value")
-          if not token:
-              raise SystemExit("GitHub did not return an OIDC token.")
-          print(token)
-          PY
-          )"
-
-          HTTP_CODE="$(curl             --silent             --show-error             --location             --retry 2             --retry-delay 10             --max-time 300             --output "$RESPONSE_FILE"             --write-out "%{http_code}"             --header "Authorization: Bearer $OIDC_TOKEN"             --header "X-NewsDiscover-Scheduler: github-actions"             --header "Accept: application/json"             "$SITE_URL/api/cron/hourly")"
-
-          cat "$RESPONSE_FILE"
-          echo
-
-          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
-            echo "::error::Hourly crawler returned HTTP $HTTP_CODE."
-            exit 1
-          fi
-
-          python - "$RESPONSE_FILE" <<'PY'
-          import json, sys
-          with open(sys.argv[1], "r", encoding="utf-8") as fh:
-              payload = json.load(fh)
-
-          if payload.get("success") is False:
-              raise SystemExit("Crawler returned success=false")
-
-          imported = payload.get("newArticlesCount", payload.get("count", 0))
-          message = payload.get("message", "Crawler completed.")
-          print(f"Hourly crawler success. Imported: {imported}. {message}")
-          PY
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          GOOGLE_INDEXING_CLIENT_EMAIL: ${{ secrets.GOOGLE_INDEXING_CLIENT_EMAIL }}
+          GOOGLE_INDEXING_PRIVATE_KEY: ${{ secrets.GOOGLE_INDEXING_PRIVATE_KEY }}
+          APP_URL: ${{ vars.NEWS_DISCOVER_URL || 'https://www.newsdiscover.org' }}
+        run: npx tsx scripts/run-crawler.ts
 
       - name: Verify published articles API
         env:

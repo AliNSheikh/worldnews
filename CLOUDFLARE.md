@@ -65,8 +65,20 @@ needs the domain's DNS on Cloudflare:
    `https://www.newsdiscover.org/${1}` (301), matching the canonical URLs.
 5. Remove the domain from the Vercel project once the Cloudflare site is live.
 
-The hourly GitHub Actions crawler calls `vars.NEWS_DISCOVER_URL` (default
-`https://www.newsdiscover.org`), so it follows the domain automatically.
+## 4. Hourly crawler (GitHub Actions)
+
+The hourly crawl runs on GitHub's runners, not on Cloudflare
+(`.github/workflows/hourly-crawler.yml` → `scripts/run-crawler.ts`). It uses
+the same crawler code and writes to the same Turso database, and submits new
+articles to Google and IndexNow from there too. Add these under GitHub →
+**Settings → Secrets and variables → Actions → Secrets**:
+
+- `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (required)
+- `GOOGLE_INDEXING_CLIENT_EMAIL`, `GOOGLE_INDEXING_PRIVATE_KEY` (already used by
+  the daily bulk-indexing workflow)
+
+The workflow's checks of the live site use the `NEWS_DISCOVER_URL` Actions
+variable (default `https://www.newsdiscover.org`).
 
 ## Free plan limits
 
@@ -75,9 +87,9 @@ The hourly GitHub Actions crawler calls `vars.NEWS_DISCOVER_URL` (default
 - 10 ms of CPU time per request. Waiting on the database or other sites does
   not count, so normal page views fit.
 - 50 outgoing requests (database queries and fetches) per request. A full
-  crawler run across many sources makes more than 50, so it fails on the free
-  plan. Single-source imports from the admin fit. The Workers Paid plan
-  ($5/month) raises this to 10,000.
+  crawl makes more than that, which is why it runs in GitHub Actions. The
+  admin's per-source **Import** fits; its **Run all sources now** button may
+  not, so use the workflow's **Run workflow** button in GitHub Actions instead.
 
 ## Local testing
 
