@@ -1,0 +1,25 @@
+# Cloudflare Workers configuration (static assets + one Worker for the API and
+# server-rendered pages). Build command: npm run build:cloudflare
+# Deploy command: npx wrangler deploy
+# Secrets (TURSO_*, ADMIN_*, CRON_SECRET, ...) are set in the Cloudflare
+# dashboard, never here.
+name = "worldnews"
+main = "worker/index.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+# Keep variables added in the Cloudflare dashboard when Wrangler deploys.
+keep_vars = true
+
+[assets]
+directory = "dist"
+binding = "ASSETS"
+# Requests that match a file in dist/ are served directly; everything else
+# (API, sitemaps, robots.txt, every page) goes to the Worker.
+not_found_handling = "none"
+
+[observability]
+enabled = true
+
+[alias]
+# See worker/shims/iconv-lite.cjs.
+"iconv-lite" = "./worker/shims/iconv-lite.cjs"

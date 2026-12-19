@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "tsx server/local.ts",
     "build": "vite build && node scripts/finalize-build.mjs",
+    "build:cloudflare": "npm run build && node scripts/cloudflare-build.mjs",
     "start": "NODE_ENV=production tsx server/local.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

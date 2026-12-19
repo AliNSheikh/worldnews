@@ -202,6 +202,12 @@ function requestOrigin(req: any): string {
 
 async function loadShell(origin: string): Promise<string> {
   if (shellCache) return shellCache;
+  // Cloudflare Pages has no file system; functions/[[path]].ts provides the shell.
+  const platformLoader = (globalThis as any).__NEWSDISCOVER_LOAD_SHELL__;
+  if (typeof platformLoader === 'function') {
+    shellCache = await platformLoader();
+    return shellCache as string;
+  }
   const candidates = [
     path.join(process.cwd(), 'dist', 'app-shell.html'),
     path.join(process.cwd(), 'app-shell.html'),
