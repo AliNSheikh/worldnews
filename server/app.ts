@@ -1,7 +1,6 @@
 import express from 'express';
 import crypto from 'crypto';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
 import { db } from './db';
 import { generateSitemapXml, generateNewsSitemapXml, generateRssXml, generateRobotsTxt, runRssImportJob, fetchAndParseRssFeed } from './rss';
 import {
@@ -980,6 +979,10 @@ export async function createApp(options: { serveFrontend?: boolean } = {}) {
   // ==========================================
   if (options.serveFrontend) {
     if (process.env.NODE_ENV !== 'production') {
+      // Loaded only for local development. The module name is kept out of the
+      // static import graph so serverless bundles (Cloudflare) never pull in Vite.
+      const viteModule = 'vite';
+      const { createServer: createViteServer } = await import(/* @vite-ignore */ viteModule);
       const vite = await createViteServer({
         server: { middlewareMode: true },
         appType: 'spa',
